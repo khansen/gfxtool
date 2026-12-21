@@ -28,8 +28,8 @@ Bytes decode(int mode, const Bytes &commands) {
     TForm1 form{};
     // Include a gap between the palette and pixel data.
     form.FileHeader.bfOffBits = 1082;
-    Bytes file(form.FileHeader.bfOffBits, 0xcc);
-    file.insert(file.end(), commands.begin(), commands.end());
+    Bytes file(form.FileHeader.bfOffBits + commands.size(), 0xcc);
+    std::copy(commands.begin(), commands.end(), file.begin() + form.FileHeader.bfOffBits);
     Bytes image(64, 0xaa);
     form.FilePtr = file.data();
     form.FileSize = static_cast<int>(file.size());
