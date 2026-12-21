@@ -1,0 +1,9 @@
+* text=auto
+# Preserve C++Builder inputs byte for byte, including DOS line endings.
+*.cpp -text
+*.h -text
+*.bpr -text
+*.txt -text
+*.asm -text
+*.dfm binary
+*.res binary
