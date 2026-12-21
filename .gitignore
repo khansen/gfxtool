@@ -1,0 +1,11 @@
+/build/
+__pycache__/
+.DS_Store
+*.~*
+*.[Ee][Xx][Ee]
+*.[Oo][Bb][Jj]
+*.[Tt][Dd][Ss]
+*.[Ll][Ii][Bb]
+*.[Nn][Ee][Ss]
+*.[Nn][Ss][Ff]
+*.[Zz][Ii][Pp]
