@@ -26,8 +26,14 @@ void __fastcall TForm1::Open1Click(TObject *Sender)
 {
 if (OpenDialog1->Execute() == false)
     return;
+if (OpenDialog1->FileName.Length() > (int)sizeof(FileName) - 5)
+    throw Exception("The bitmap filename is too long.");
 if (BmpLoaded)
+    {
     GlobalFree(FilePtr);
+    DeleteObject(Bmp.bmhnd);
+    BmpLoaded = false;
+    }
 
 strcpy(FileName, OpenDialog1->FileName.c_str());
 
@@ -49,35 +55,48 @@ if (FileHandle == INVALID_HANDLE_VALUE)
 // Retrieve filesize
 
 FileSize = GetFileSize(FileHandle, NULL);
+if (FileSize < 14 + 40 + 4*256)
+    {
+    CloseHandle(FileHandle);
+    throw Exception("Incomplete bitmap header or palette.");
+    }
 
 FilePtr = (BYTE *)GlobalAlloc(GMEM_FIXED, FileSize);
 if (FilePtr == NULL)
     {
-    Application->MessageBox("Fatal error: Could not allocate memory for file.", "Error message", MB_OK);
-    Application->Terminate();
+    CloseHandle(FileHandle);
+    throw Exception("Could not allocate memory for file.");
     }
 
 // Read contents of file
 
 unsigned long NumBytes;
-ReadFile(FileHandle,
+BOOL readOK = ReadFile(FileHandle,
         FilePtr,
         FileSize,
         &NumBytes,
         NULL);
 CloseHandle(FileHandle);
+if (!readOK || NumBytes != (unsigned long)FileSize)
+    {
+    GlobalFree(FilePtr);
+    throw Exception("Could not read the bitmap.");
+    }
 
 memcpy((void *)&FileHeader, FilePtr, 14);
 memcpy((void *)&InfoHeader, &FilePtr[14], 40);
 
-if (InfoHeader.biBitCount != 8)
+if (FileHeader.bfType != 0x4D42 || InfoHeader.biSize != 40
+    || InfoHeader.biBitCount != 8 || InfoHeader.biPlanes != 1
+    || (InfoHeader.biCompression != BI_RGB && InfoHeader.biCompression != BI_RLE8)
+    || FileHeader.bfOffBits < 14 + 40 + 4*256 || FileHeader.bfOffBits > (DWORD)FileSize
+    || InfoHeader.biWidth <= 0 || InfoHeader.biHeight <= 0
+    || (InfoHeader.biWidth & 7) || (InfoHeader.biHeight & 7)
+    || (InfoHeader.biWidth / 8) > (int)sizeof(NameTable) / (InfoHeader.biHeight / 8))
     {
-    Application->MessageBox("Sorry, only 8-bit bitmaps allowed.", "Error message", MB_OK);
-    Application->Terminate();
+    GlobalFree(FilePtr);
+    throw Exception("Expected an 8-bit bitmap of up to 4096 complete 8x8 tiles.");
     }
-
-if (BmpLoaded)
-    DeleteObject(Bmp.bmhnd);
 
 // Set up bitmap header
 
@@ -93,13 +112,21 @@ Bmp.bminfo.bmiHeader.biClrImportant = 0;
 
 // Create bitmap
 
-Bmp.bmhnd = CreateDIBSection(GetDC(Form1->Handle),
+HDC dc = GetDC(Form1->Handle);
+Bmp.bmhnd = CreateDIBSection(dc,
                                 (BITMAPINFO *)&Bmp.bminfo,
                                 DIB_RGB_COLORS,
                                 &Bmp.bmptr,
                                 NULL,
                                 NULL);
 
+ReleaseDC(Form1->Handle, dc);
+if (!Bmp.bmhnd)
+    {
+    GlobalFree(FilePtr);
+    throw Exception("Could not create the bitmap.");
+    }
+BmpLoaded = true;
 memcpy((void *)Bmp.bminfo.bmiColors, (void *)&FilePtr[40+14], 4*256);
 
 // Decode bitmap
@@ -205,6 +232,8 @@ for (int y=0; y<tilesy; y++)
             NameTable[ntpos++] = DupeTile;
         else
             {
+            if (numtiles >= 256)
+                throw Exception("More than 256 distinct tiles in a single name table.");
             chrpos += 16;
             NameTable[ntpos++] = (BYTE)numtiles;
             }
@@ -236,8 +265,6 @@ FileDump(NameFileName, NameTable, tilesx*tilesy);
 ///////////////////
 
 //int PPUAddr = 0x2000;
-
-BmpLoaded = true;
 }
 //---------------------------------------------------------------------------
 void __fastcall TForm1::FormClose(TObject *Sender, TCloseAction &Action)
@@ -254,11 +281,13 @@ if (BmpLoaded)
 void TForm1::DecompressBitmap(void)
 {
 BYTE n, c;
-int ofs = 14 + 40 + 4*256;  // start of pixel data
+int ofs = FileHeader.bfOffBits;
 int bmpos = (InfoHeader.biWidth * InfoHeader.biHeight) - InfoHeader.biWidth;
 BYTE *ptr = (BYTE *)Bmp.bmptr;
 if (InfoHeader.biCompression == BI_RGB)
     {   // Uncompressed
+    if (FileSize - ofs < InfoHeader.biWidth * InfoHeader.biHeight)
+        throw Exception("Incomplete bitmap data.");
     for (int y=0; y<InfoHeader.biHeight; y++)
         {
         for (int x=0; x<InfoHeader.biWidth; x++)
@@ -270,18 +299,26 @@ if (InfoHeader.biCompression == BI_RGB)
     return;
     }
 
-// RLE compression
+// RLE compression. Short rows and deltas can leave pixels untouched.
+memset(ptr, 0, InfoHeader.biWidth * InfoHeader.biHeight);
+int rowstart = bmpos;
 while(1)
     {
+    if (FileSize - ofs < 2)
+        throw Exception("Incomplete RLE command.");
     n = FilePtr[ofs++];
     c = FilePtr[ofs++];
+    int count = n ? n : (c > 2 ? c : 0);
+    if (count && (rowstart < 0 || bmpos + count > rowstart + InfoHeader.biWidth))
+        throw Exception("RLE run extends beyond the row.");
     if (n == 0)
         {
         if (c == 0)
             {   // end of line
-            bmpos -= InfoHeader.biWidth * 2;
-            while (ofs & 1)
-                ofs++;
+            rowstart -= InfoHeader.biWidth;
+            if (rowstart < -InfoHeader.biWidth)
+                throw Exception("Too many RLE rows.");
+            bmpos = rowstart;
             }
         else if (c == 1)
             {   // end of bitmap
@@ -289,11 +326,18 @@ while(1)
             }
         else if (c == 2)
             {   // delta
-            bmpos += FilePtr[ofs++];
-            bmpos -= FilePtr[ofs++] * InfoHeader.biWidth;
+            if (FileSize - ofs < 2)
+                throw Exception("Incomplete RLE delta.");
+            int x = bmpos - rowstart + FilePtr[ofs++];
+            rowstart -= FilePtr[ofs++] * InfoHeader.biWidth;
+            if (rowstart < 0 || x > InfoHeader.biWidth)
+                throw Exception("RLE delta extends beyond the bitmap.");
+            bmpos = rowstart + x;
             }
         else
             {
+            if (FileSize - ofs < c + (c & 1))
+                throw Exception("Incomplete RLE literal.");
             for (int i=0; i<c; i++)
                 ptr[bmpos++] = FilePtr[ofs++];
             if (c & 1)
